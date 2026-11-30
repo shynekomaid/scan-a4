@@ -60,3 +60,7 @@ scan-a4 договір.pdf
 - A4 у кольорі на 300 dpi — приблизно 20–60 с на сторінку.
 - Корисні опції драйвера `epsonscan2` (`scanimage -d <пристрій> -A`):
   `--text-enhance`, `--remove-background`, `--dropout Red|Green|Blue`, `--rotate`, `--brightness`, `--contrast`.
+
+## Ліцензія
+
+[MIT](LICENSE)
