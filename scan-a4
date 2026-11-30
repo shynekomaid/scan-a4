@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# scan-a4 — сканує сторінки A4 по одній і збирає їх в один PDF.
+#
+# Використання:
+#   scan-a4                 → ~/Documents/Scans/scan_YYYY-MM-DD_HH-MM-SS.pdf
+#   scan-a4 договір.pdf     → у вказаний файл
+#
+# Налаштування через змінні середовища:
+#   SCAN_DPI=300            роздільність (50..4800; для документів 200–300)
+#   SCAN_MODE=Color         Color | Gray | BW  (чорно-біле)
+#   SCAN_ENHANCE=1          1 = text-enhance + remove-background (документи), 0 = без обробки (фото)
+#   SCAN_DEVICE=...         конкретний пристрій зі `scanimage -L` (інакше — автопошук)
+
+set -euo pipefail
+
+DPI="${SCAN_DPI:-300}"
+case "${SCAN_MODE:-Color}" in
+  [Gg]ray*)                  MODE=Grayscale ;;
+  [Bb][Ww]|[Mm]ono*|[Ll]ine*) MODE=Monochrome ;;
+  *)                         MODE=Color ;;
+esac
+
+# Обробка для документів: чіткіший текст і білий фон. SCAN_ENHANCE=0 — вимкнути (для фото).
+EXTRA=()
+if [[ "${SCAN_ENHANCE:-1}" != 0 ]]; then
+  EXTRA=(--text-enhance Normal --remove-background Standard)
+fi
+OUT_DIR="$HOME/Documents/Scans"
+
+if [[ $# -ge 1 ]]; then
+  OUT="$1"
+else
+  mkdir -p "$OUT_DIR"
+  OUT="$OUT_DIR/scan_$(date +%Y-%m-%d_%H-%M-%S).pdf"
+fi
+[[ "$OUT" == *.pdf ]] || OUT="$OUT.pdf"
+
+for cmd in scanimage img2pdf; do
+  command -v "$cmd" >/dev/null || { echo "Немає '$cmd'. Встанови: sudo pacman -S sane img2pdf"; exit 1; }
+done
+
+# --- пошук сканера ---------------------------------------------------------
+if [[ -n "${SCAN_DEVICE:-}" ]]; then
+  DEV="$SCAN_DEVICE"
+else
+  echo "Шукаю сканер…"
+  DEV="$(scanimage -f '%d%n' 2>/dev/null | grep -i -m1 -E 'epson|V19' || true)"
+  [[ -n "$DEV" ]] || DEV="$(scanimage -f '%d%n' 2>/dev/null | head -n1 || true)"
+  if [[ -z "$DEV" ]]; then
+    echo "Сканер не знайдено. Перевір кабель (перепідключи USB) і 'scanimage -L'."
+    exit 1
+  fi
+fi
+echo "Сканер: $DEV"
+echo "Режим: $MODE, ${DPI} dpi, A4 → $OUT"
+echo
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+page=0
+
+scan_page() {
+  local n=$((page + 1))
+  local file
+  file="$(printf '%s/page_%03d.png' "$TMP" "$n")"
+  echo ">>> Сканую сторінку $n…"
+  if ! scanimage -d "$DEV" --format=png --resolution "$DPI" --mode "$MODE" \
+         --scan-area A4 "${EXTRA[@]}" -o "$file" 2>"$TMP/err"; then
+    echo "Помилка сканування:"; cat "$TMP/err"
+    echo "Доступні опції: scanimage -d '$DEV' -A"
+    return 1
+  fi
+  page=$n
+  echo "    Готово: сторінка $page."
+}
+
+build_pdf() {
+  if (( page == 0 )); then
+    echo "Жодної сторінки не відскановано — PDF не створено."
+    return
+  fi
+  mkdir -p "$(dirname "$OUT")"
+  img2pdf --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png
+  echo
+  echo "✔ PDF збережено: $OUT ($page стор.)"
+}
+
+# --- головний цикл -------------------------------------------------------
+read -rp "Поклади першу сторінку і натисни Enter… " _
+scan_page || true
+
+while true; do
+  echo
+  echo "  [Enter] наступна сторінка   [f] фіналізувати PDF   [r] пересканувати останню   [q] скасувати"
+  read -rp "> " ans
+  case "${ans,,}" in
+    # друга літера — та сама клавіша в українській розкладці
+    ""|c|с)         scan_page || true ;;
+    r|к)
+      if (( page > 0 )); then
+        rm -f "$(printf '%s/page_%03d.png' "$TMP" "$page")"
+        page=$((page - 1))
+      fi
+      scan_page || true ;;
+    f|а)            build_pdf; break ;;
+    q|й)        echo "Скасовано, нічого не збережено."; break ;;
+    *)              echo "Не зрозумів. Enter / f / r / q." ;;
+  esac
+done

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# scan-tui — простий TUI для сканування A4 у PDF (Epson Perfection V19 / будь-який SANE-сканер).
+# Потрібно: sane, epsonscan2, img2pdf, gum, imagemagick (для повороту сторінок).
+#
+#   scan-tui
+#   SCAN_DIR=/куди/зберігати scan-tui     (за замовчуванням ~/Documents/Scans)
+
+set -uo pipefail
+
+SCAN_DIR="${SCAN_DIR:-$HOME/Documents/Scans}"
+ACCENT=212
+
+for cmd in scanimage img2pdf gum magick; do
+  command -v "$cmd" >/dev/null || { echo "Немає '$cmd'."; exit 1; }
+done
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+title() {
+  clear
+  gum style --border rounded --border-foreground "$ACCENT" --padding "0 2" --bold \
+    "🖨  Сканування A4 → PDF" "$@"
+}
+
+page_file() { printf '%s/page_%03d.png' "$TMP" "$1"; }
+
+# --- 1. Сканер -----------------------------------------------------------
+title
+if [[ -n "${SCAN_DEVICE:-}" ]]; then
+  DEV="$SCAN_DEVICE"
+else
+  gum spin --spinner dot --title "Шукаю сканер…" -- \
+    bash -c 'scanimage -f "%d%n" 2>/dev/null > "$1"' _ "$TMP/devs"
+  DEV="$(grep -i -m1 -E 'epson|V19' "$TMP/devs" || head -n1 "$TMP/devs")"
+fi
+if [[ -z "$DEV" ]]; then
+  gum style --foreground 196 "Сканер не знайдено. Перепідключи USB і спробуй ще раз."
+  exit 1
+fi
+
+new_session() {
+  # --- 2. Налаштування -----------------------------------------------------
+  title "Сканер: $DEV"
+
+  PRESET="$(gum choose --header "Що скануємо?" \
+    "Документ — сірий, 300 dpi" \
+    "Документ — кольоровий, 300 dpi" \
+    "Текст — чорно-білий, 300 dpi (найменший файл)" \
+    "Фото — кольорове, 600 dpi, без обробки" \
+    "Вручну…")" || exit 0
+
+  ENHANCE=1
+  case "$PRESET" in
+    "Документ — сірий"*)      MODE=Grayscale;  DPI=300 ;;
+    "Документ — кольоровий"*) MODE=Color;      DPI=300 ;;
+    "Текст"*)                 MODE=Monochrome; DPI=300 ;;
+    "Фото"*)                  MODE=Color;      DPI=600; ENHANCE=0 ;;
+    *)
+      MODE="$(gum choose --header "Режим" Color Grayscale Monochrome)" || exit 0
+      DPI="$(gum choose --header "Роздільність, dpi" --selected 300 150 200 300 600 1200)" || exit 0
+      gum confirm "Покращувати текст і прибирати фон?" && ENHANCE=1 || ENHANCE=0
+      ;;
+  esac
+
+  EXTRA=()
+  (( ENHANCE )) && EXTRA=(--text-enhance Normal --remove-background Standard)
+
+  NAME="$(gum input --header "Назва файлу (без .pdf)" \
+          --value "scan_$(date +%Y-%m-%d_%H-%M-%S)" --width 60)" || exit 0
+  [[ -n "$NAME" ]] || NAME="scan_$(date +%Y-%m-%d_%H-%M-%S)"
+  NAME="${NAME%.pdf}"
+  if [[ "$NAME" == /* ]]; then OUT="$NAME.pdf"; else OUT="$SCAN_DIR/$NAME.pdf"; fi
+
+  rm -f "$TMP"/page_*.png
+  PAGES=0
+  INFO="$MODE · ${DPI} dpi · обробка: $( ((ENHANCE)) && echo так || echo ні )"
+}
+
+scan_page() {
+  local n=$((PAGES + 1)) f
+  f="$(page_file "$n")"
+  if gum spin --spinner pulse --title "Сканую сторінку $n… (≈20–60 с)" --show-error -- \
+       scanimage -d "$DEV" --format=png --resolution "$DPI" --mode "$MODE" \
+         --scan-area A4 "${EXTRA[@]}" -o "$f"; then
+    PAGES=$n
+    MSG="✔ Сторінка $n відсканована."
+  else
+    rm -f "$f"
+    MSG="✘ Помилка сканування сторінки $n."
+  fi
+}
+
+save_pdf() {
+  mkdir -p "$(dirname "$OUT")"
+  if img2pdf --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png; then
+    title "Збережено: $OUT" "Сторінок: $PAGES"
+    local next
+    next="$(gum choose "Відкрити PDF" "Нове сканування" "Вийти")" || exit 0
+    case "$next" in
+      "Відкрити PDF")    xdg-open "$OUT" >/dev/null 2>&1 & disown; exit 0 ;;
+      "Нове сканування") return 0 ;;
+      *)                 exit 0 ;;
+    esac
+  else
+    MSG="✘ Не вдалося зібрати PDF."
+    return 1
+  fi
+}
+
+# --- 3. Головний цикл ----------------------------------------------------
+while true; do
+  new_session
+  MSG="Поклади сторінку текстом донизу до кута зі стрілкою."
+
+  while true; do
+    title "$INFO" "Файл: $OUT" "Сторінок: $PAGES"
+    echo; gum style --foreground "$ACCENT" "$MSG"; echo
+
+    opts=()
+    if (( PAGES == 0 )); then
+      opts+=("Сканувати першу сторінку")
+    else
+      opts+=("Сканувати наступну сторінку" "Зберегти PDF і завершити"
+             "Пересканувати останню" "Повернути останню на 180°" "Видалити останню")
+    fi
+    opts+=("Скасувати")
+
+    act="$(gum choose --header "Дія" "${opts[@]}")" || act="Скасувати"
+    case "$act" in
+      Сканувати*) scan_page ;;
+      Зберегти*)  save_pdf && break ;;
+      Пересканувати*)
+        rm -f "$(page_file "$PAGES")"; PAGES=$((PAGES - 1)); scan_page ;;
+      Повернути*)
+        magick "$(page_file "$PAGES")" -rotate 180 "$(page_file "$PAGES")" \
+          && MSG="↻ Сторінку $PAGES повернуто." ;;
+      Видалити*)
+        rm -f "$(page_file "$PAGES")"; MSG="Сторінку $PAGES видалено."; PAGES=$((PAGES - 1)) ;;
+      Скасувати)
+        if (( PAGES == 0 )) || gum confirm "Скасувати? Відскановані сторінки ($PAGES) буде втрачено."; then
+          exit 0
+        fi ;;
+    esac
+  done
+done
