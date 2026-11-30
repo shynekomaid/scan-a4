@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# scan-fix — вирівнює нахил і центрує вміст сторінок у вже готових PDF-сканах.
+#
+#   scan-fix                         ~/Documents/Scans/*.pdf → ~/Documents/Scans_Proc/
+#   scan-fix ВХІД_ПАПКА ВИХІД_ПАПКА
+#   scan-fix файл.pdf [ВИХІД_ПАПКА]
+#
+# Для кожної сторінки:
+#   1. дістає картинку з PDF без втрат (pdfimages, PPM/PBM/PGM);
+#   2. шукає кут нахилу перебором (-2°…+2°): кут, за якого рядки тексту найчіткіші;
+#   3. повертає сторінку і знаходить межі вмісту: темне або кольорове (синя ручка,
+#      печатки), без пилу і краю скла;
+#   4. зсуває сторінку цілою (нічого не обрізає), щоб вміст став по центру A4 по ширині;
+#      по висоті — по центру, якщо сторінка заповнена, інакше верхній відступ як був.
+# Оригінали не змінюються. Потрібно: poppler (pdfimages), imagemagick, img2pdf.
+
+set -euo pipefail
+
+IN="${1:-$HOME/Documents/Scans}"
+OUT="${2:-$HOME/Documents/Scans_Proc}"
+JOBS="${JOBS:-$(nproc)}"
+
+for cmd in pdfimages magick img2pdf; do
+  command -v "$cmd" >/dev/null || { echo "Немає '$cmd'."; exit 1; }
+done
+
+# --- обробка однієї картинки-сторінки ----------------------------------
+fix_page() {
+  local src="$1" dst="$2"
+  local S=25            # масштаб (%) для аналізу
+  local EDGE=15         # px краю, що вважаються «краєм скла»
+  local MIN=70          # мінімальне поле по висоті, px (≈6 мм при 300 dpi)
+
+  local W H
+  read -r W H < <(magick identify -format "%w %h" "$src")
+
+  # Маска тексту для пошуку кута: сірий, зменшений, чорно-білий, текст = білий.
+  local tmp; tmp="$(mktemp -d)"
+  magick "$src" -shave ${EDGE}x${EDGE} -colorspace gray -resize 30% -threshold 75% -negate "$tmp/s.png"
+
+  # Перебір кута: максимум розкиду середньої яскравості рядків.
+  # Один виклик magick на весь набір кутів — у рази швидше, ніж по одному.
+  search() {  # $@ — кути; друкує найкращий
+    local args=() a
+    for a in "$@"; do
+      args+=( \( "$tmp/s.png" -background black -rotate "$a" +repage -resize '1x!' \
+                 -format "$a %[fx:standard_deviation]\n" -write info: +delete \) )
+    done
+    magick -size 1x1 xc:black "${args[@]}" null: | sort -k2 -g | tail -n1 | cut -d' ' -f1
+  }
+  local best
+  best="$(search $(seq -2.0 0.2 2.0))"
+  best="$(search $(awk -v c="$best" 'BEGIN{for(d=-0.15;d<=0.151;d+=0.05) printf "%.2f\n", c+d}'))"
+
+  # Повернути оригінал; край скла замалювати білим.
+  magick "$src" -shave ${EDGE}x${EDGE} -bordercolor white -border $EDGE \
+    -background white -rotate "$best" +repage "$tmp/r.miff"
+
+  local RW RH
+  read -r RW RH < <(magick identify -format "%w %h" "$tmp/r.miff")
+
+  # Межі вмісту. Маска = темне (текст, лінії) АБО кольорове (синя ручка, печатки);
+  # пил прибираємо за площею плями, а не розмиттям, щоб не загубити блідий рукопис.
+  local bb; bb="$(magick "$tmp/r.miff" -resize ${S}% \
+      \( -clone 0 -colorspace gray -threshold 85% -negate \) \
+      \( -clone 0 -colorspace HCL -channel G -separate +channel -threshold 12% \) \
+      -delete 0 -compose lighten -composite -type bilevel \
+      -define connected-components:area-threshold=6 -define connected-components:mean-color=true \
+      -connected-components 8 -format "%@" info:)"
+  local bw bh bx by
+  IFS='x+' read -r bw bh bx by <<<"$bb"
+  local k=$((100 / S))
+  bw=$(( (bw + 2) * k )); bh=$(( (bh + 2) * k )); bx=$(( (bx - 1) * k )); by=$(( (by - 1) * k ))
+
+  # Сторінку не обрізаємо — лише зсуваємо цілою, щоб нічого не загубити,
+  # навіть якщо межі визначились неточно.
+  local ox=$(( (RW - W) / 2 )) oy=$(( (RH - H) / 2 ))   # поворот збільшує полотно
+  local tx ty
+  if (( bw < 50 || bh < 50 || bw > RW || bh > RH )); then
+    tx=$(( -ox )); ty=$(( -oy ))                        # порожня / не вийшло — без зсуву
+  else
+    tx=$(( (W - bw) / 2 - bx ))
+    if (( bh * 100 > H * 80 )); then
+      ty=$(( (H - bh) / 2 - by ))                       # повна сторінка — центр по висоті
+    else
+      local y=$(( by - oy ))                            # інакше — верхній відступ як був
+      (( y < MIN )) && y=$MIN
+      (( y + bh > H - MIN )) && y=$(( H - MIN - bh ))
+      (( y < 0 )) && y=0
+      ty=$(( y - by ))
+    fi
+  fi
+
+  magick -size ${W}x${H} xc:white "$tmp/r.miff" \
+    -geometry "$(printf '%+d%+d' "$tx" "$ty")" -compose over -composite -type truecolor "$dst"
+  rm -rf "$tmp"
+  printf '%s: кут %s°\n' "$(basename "$dst" .png)" "$best"
+}
+export -f fix_page
+# Кожен процес magick — в один потік: паралелимо по сторінках, а не всередині magick.
+export MAGICK_THREAD_LIMIT=1
+
+# --- список PDF ----------------------------------------------------------
+if [[ -f "$IN" ]]; then
+  files=("$IN")
+  [[ $# -ge 2 ]] || OUT="$(dirname "$IN")/../Scans_Proc"
+else
+  shopt -s nullglob
+  files=("$IN"/*.pdf)
+fi
+(( ${#files[@]} )) || { echo "Немає PDF у $IN"; exit 1; }
+mkdir -p "$OUT"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# 1. Дістати сторінки всіх PDF.
+echo "Дістаю сторінки з ${#files[@]} PDF…"
+for i in "${!files[@]}"; do
+  d="$WORK/$i"; mkdir -p "$d/src" "$d/fix"
+  pdfimages "${files[$i]}" "$d/src/p"   # PPM без стиснення: -png у рази повільніше
+  basename "${files[$i]}" .pdf > "$d/name"
+done
+
+# 2. Обробити всі сторінки паралельно.
+total="$(find "$WORK" -path '*/src/*.p?m' | wc -l)"
+echo "Обробляю $total сторінок у $JOBS потоків…"
+find "$WORK" -path '*/src/*.p?m' -print0 | sort -z |
+  xargs -0 -P "$JOBS" -I{} bash -c 'f="$1"; d="$(dirname "$(dirname "$f")")"
+    fix_page "$f" "$d/fix/$(basename "${f%.*}").png" | sed "s|^|  $(cat "$d/name") |"' _ {}
+
+# 3. Зібрати PDF.
+for i in "${!files[@]}"; do
+  pdf="${files[$i]}"; name="$(basename "$pdf" .pdf)"
+  dpi="$(pdfimages -list "$pdf" | awk 'NR==3{print $13}')"
+  img2pdf --pillow-limit-break --pagesize A4 --imgsize "${dpi:-300}dpi" \
+    -o "$OUT/$name.pdf" "$WORK/$i/fix"/*.png
+  echo "✔ $name.pdf"
+done
+
+echo
+echo "✔ Готово: $OUT"

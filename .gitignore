@@ -3,3 +3,6 @@
 *.png
 *.pnm
 *.tiff
+*.pgm
+*.ppm
+*.pbm
