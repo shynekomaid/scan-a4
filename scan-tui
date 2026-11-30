@@ -58,7 +58,8 @@ new_session() {
     "Фото"*)                  MODE=Color;      DPI=600; ENHANCE=0 ;;
     *)
       MODE="$(gum choose --header "Режим" Color Grayscale Monochrome)" || exit 0
-      DPI="$(gum choose --header "Роздільність, dpi" --selected 300 150 200 300 600 1200)" || exit 0
+      DPI="$(gum choose --header "Роздільність, dpi (1200 — дуже повільно і ~сотні МБ на сторінку)" \
+             --selected 300 150 200 300 600 1200)" || exit 0
       gum confirm "Покращувати текст і прибирати фон?" && ENHANCE=1 || ENHANCE=0
       ;;
   esac
@@ -93,7 +94,9 @@ scan_page() {
 
 save_pdf() {
   mkdir -p "$(dirname "$OUT")"
-  if img2pdf --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png; then
+  # --pillow-limit-break: від ~1200 dpi сторінка A4 більша за ліміт Pillow (89 Мпікс)
+  if gum spin --spinner dot --title "Збираю PDF ($PAGES стор.)…" --show-error -- \
+       img2pdf --pillow-limit-break --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png; then
     title "Збережено: $OUT" "Сторінок: $PAGES"
     local next
     next="$(gum choose "Відкрити PDF" "Нове сканування" "Вийти")" || exit 0
@@ -103,7 +106,8 @@ save_pdf() {
       *)                 exit 0 ;;
     esac
   else
-    MSG="✘ Не вдалося зібрати PDF."
+    rm -f "$OUT"
+    MSG="✘ Не вдалося зібрати PDF. Сторінки збережені — можна спробувати ще раз."
     return 1
   fi
 }

@@ -81,7 +81,9 @@ build_pdf() {
     return
   fi
   mkdir -p "$(dirname "$OUT")"
-  img2pdf --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png
+  echo "Збираю PDF…"
+  # --pillow-limit-break: від ~1200 dpi сторінка A4 більша за ліміт Pillow (89 Мпікс)
+  img2pdf --pillow-limit-break --pagesize A4 --imgsize "${DPI}dpi" -o "$OUT" "$TMP"/page_*.png
   echo
   echo "✔ PDF збережено: $OUT ($page стор.)"
 }
